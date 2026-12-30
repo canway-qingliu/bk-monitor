@@ -62,7 +62,7 @@ class RumPrecalculateStorage:
         storage.save(docs)              # 走 ES bulk API 写入
     """
 
-    DEFAULT_STORAGE_DISPERSED_COUNT = 5
+    DEFAULT_STORAGE_DISPERSED_COUNT = 3
     TABLE_KINDS = ("session", "view")
     MAPPING_SETTINGS = {
         "dynamic_templates": [
@@ -107,12 +107,14 @@ class RumPrecalculateStorage:
         return set(clusters.values_list("cluster_id", flat=True))
 
     @staticmethod
-    def _global_clusters(datalink: DataLink | None) -> list[dict[str, Any]]:
+    def _global_clusters(datalink: DataLink | None, table_kind: str | None = None) -> list[dict[str, Any]]:
         if not datalink or not datalink.pre_calculate_config:
             return []
         clusters = datalink.pre_calculate_config.get("cluster") or []
-        if len({entry["cluster_id"] for entry in clusters}) > 1:
-            raise ValueError("RUM 全局预计算分表必须使用同一个 ES 集群")
+        if table_kind:
+            clusters = [entry for entry in clusters if table_kind in entry["table_name"]]
+        if len({entry["table_name"] for entry in clusters}) != len(clusters):
+            raise ValueError("RUM 预计算分表名称重复")
         return clusters
 
     @classmethod
@@ -125,7 +127,7 @@ class RumPrecalculateStorage:
         return [field for field in fields if field["field_name"] != "time"]
 
     @classmethod
-    def _build_default_clusters(cls, storage_id: int, table_kinds: tuple[str, ...]) -> list[dict[str, Any]]:
+    def _build_default_clusters(cls, storage_ids: list[int], table_kinds: tuple[str, ...]) -> list[dict[str, Any]]:
         clusters: list[dict[str, Any]] = []
         for kind in table_kinds:
             table_prefix = (
@@ -136,7 +138,7 @@ class RumPrecalculateStorage:
             for index in range(cls.DEFAULT_STORAGE_DISPERSED_COUNT):
                 clusters.append(
                     {
-                        "cluster_id": storage_id,
+                        "cluster_id": storage_ids[index % len(storage_ids)],
                         "table_name": f"{table_prefix}_auto_{index + 1}",
                     }
                 )
@@ -169,7 +171,7 @@ class RumPrecalculateStorage:
         if table_kind not in cls.TABLE_KINDS:
             raise ValueError(_("table_kind 必须是 session 或 view"))
         datalink = DataLink.get_data_link(GLOBAL_CONFIG_BK_BIZ_ID)
-        if any(table_kind in entry["table_name"] for entry in cls._global_clusters(datalink)):
+        if cls._global_clusters(datalink, table_kind):
             return datalink
         if not RumApplication.objects.filter(is_enabled=True).exists():
             return None
@@ -181,8 +183,7 @@ class RumPrecalculateStorage:
         datalink = cls.get_datalink_or_none(table_kind)
         return [
             {"table_name": ci["table_name"], "cluster_id": ci["cluster_id"]}
-            for ci in cls._global_clusters(datalink)
-            if table_kind in ci["table_name"]
+            for ci in cls._global_clusters(datalink, table_kind)
         ]
 
     @classmethod
@@ -199,7 +200,7 @@ class RumPrecalculateStorage:
 
         table_ids: list[str] = [ci["table_name"] for ci in cluster_infos]
         cluster_ids = {info["cluster_id"] for info in cluster_infos}
-        if not cluster_ids.issubset(cls._es_cluster_ids()) or len(set(table_ids)) != len(table_ids):
+        if not cluster_ids.issubset(cls._es_cluster_ids()):
             logger.error("[RumPrecalculateStorage] invalid global storage configuration: %s", table_kind)
             return None, None, None
         table_storage_mapping = {
@@ -272,21 +273,20 @@ class RumPrecalculateStorage:
 
     @classmethod
     def _create_default(cls, table_kind: str, datalink: DataLink | None) -> DataLink | None:
-        """首次使用全局默认 ES；补齐另一类分表时复用已有的全局预计算集群。"""
-        clusters = cls._global_clusters(datalink)
-        default_storage_id = (
-            clusters[0]["cluster_id"]
-            if clusters
-            else RumApplicationHelper.get_default_cluster_id(GLOBAL_CONFIG_BK_BIZ_ID)
-        )
-        if not default_storage_id or default_storage_id not in cls._es_cluster_ids():
-            logger.warning("[PreCalculate] no available global storage, skip create config")
-            return None
+        """首次使用全局默认 ES；补齐另一类分表时按配置顺序轮用已有分表的集群。"""
+        fallback_ids = []
+        valid_ids = cls._es_cluster_ids()
+        if not cls._global_clusters(datalink):
+            default_storage_id = RumApplicationHelper.get_default_cluster_id(GLOBAL_CONFIG_BK_BIZ_ID)
+            if not default_storage_id or default_storage_id not in valid_ids:
+                logger.warning("[PreCalculate] no available global storage, skip create config")
+                return None
+            fallback_ids = [default_storage_id]
 
         if datalink is None:
-            default_config = {"cluster": cls._build_default_clusters(default_storage_id, cls.TABLE_KINDS)}
+            default_config = {"cluster": cls._build_default_clusters(fallback_ids, cls.TABLE_KINDS)}
             datalink = DataLink.create_global(pre_calculate_config=default_config)
-            if any(table_kind in entry["table_name"] for entry in cls._global_clusters(datalink)):
+            if cls._global_clusters(datalink, table_kind):
                 return datalink
 
         with transaction.atomic(using=DATABASE_CONNECTION_NAME):
@@ -294,9 +294,12 @@ class RumPrecalculateStorage:
             current_clusters = cls._global_clusters(locked_datalink)
             if any(table_kind in entry["table_name"] for entry in current_clusters):
                 return locked_datalink
+            storage_ids = [entry["cluster_id"] for entry in current_clusters] or fallback_ids
+            if not storage_ids or not set(storage_ids).issubset(valid_ids):
+                logger.warning("[PreCalculate] invalid global ES clusters, skip create config")
+                return None
             current_config = dict(locked_datalink.pre_calculate_config or {})
-            storage_id = current_clusters[0]["cluster_id"] if current_clusters else default_storage_id
-            new_items = cls._build_default_clusters(storage_id, (table_kind,))
+            new_items = cls._build_default_clusters(storage_ids, (table_kind,))
             locked_datalink.pre_calculate_config = {**current_config, "cluster": current_clusters + new_items}
             locked_datalink.save(update_fields=["pre_calculate_config"])
             return locked_datalink

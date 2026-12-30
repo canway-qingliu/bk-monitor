@@ -18,7 +18,7 @@ GLOBAL_CONFIG_BK_BIZ_ID = 0
 class DataLink(models.Model):
     """
     数据链路配置
-    预计算只使用全局配置（bk_biz_id=0），所有业务共享同一个 ES 集群。
+    预计算只使用全局配置（bk_biz_id=0），所有业务共享分表，每张表可独立指定 ES 集群。
     {
         "cluster": [
             {
@@ -26,8 +26,12 @@ class DataLink(models.Model):
                 "table_name": "rum_global_session_precalculate_auto_1"
             },
             {
-                "cluster_id": 1,
-                "table_name": "rum_global_view_precalculate_auto_1"
+                "cluster_id": 2,
+                "table_name": "rum_global_session_precalculate_auto_2"
+            },
+            {
+                "cluster_id": 3,
+                "table_name": "rum_global_session_precalculate_auto_3"
             }
         ]
     }

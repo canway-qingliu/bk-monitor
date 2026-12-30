@@ -11,7 +11,7 @@ specific language governing permissions and limitations under the License.
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -96,13 +96,11 @@ class TestCreateDefaultAndGetDataLink:
         mock_create_global.assert_called_once()
         assert set(captured) == {"pre_calculate_config"}
         clusters = captured["pre_calculate_config"]["cluster"]
-        assert len(clusters) == RumPrecalculateStorage.DEFAULT_STORAGE_DISPERSED_COUNT * 2
-        assert {entry["cluster_id"] for entry in clusters} == {42}
-        assert all("_biz_" not in entry["table_name"] and "_space_" not in entry["table_name"] for entry in clusters)
-        session_tables = [c for c in clusters if "session" in c["table_name"]]
-        view_tables = [c for c in clusters if "view" in c["table_name"]]
-        assert len(session_tables) == RumPrecalculateStorage.DEFAULT_STORAGE_DISPERSED_COUNT
-        assert len(view_tables) == RumPrecalculateStorage.DEFAULT_STORAGE_DISPERSED_COUNT
+        assert clusters == [
+            {"cluster_id": 42, "table_name": f"rum_global_{kind}_precalculate_auto_{number}"}
+            for kind in ("session", "view")
+            for number in (1, 2, 3)
+        ]
         assert result.pre_calculate_config == captured["pre_calculate_config"]
 
     def test_unavailable_es_does_not_become_global_default(self, mocker, es_clusters):
@@ -112,11 +110,15 @@ class TestCreateDefaultAndGetDataLink:
         es_clusters.assert_called_once_with(bk_tenant_id=DEFAULT_TENANT_ID, cluster_type=ClusterInfo.TYPE_ES)
         create.assert_not_called()
 
-    def test_create_default_assigns_new_dict_and_uses_update_fields_on_existing_datalink(self):
+    @pytest.mark.parametrize(
+        ("existing_ids", "expected_ids"),
+        [([42] * 5, [42] * 3), ([10, 42, 99], [10, 42, 99]), ([99, 10], [99, 10, 99])],
+    )
+    def test_create_default_preserves_existing_tables_and_reuses_their_clusters(self, existing_ids, expected_ids):
         original_config = {
             "cluster": [
-                {"cluster_id": 42, "table_name": f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_{i + 1}"}
-                for i in range(5)
+                {"cluster_id": cluster_id, "table_name": f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_{number}"}
+                for number, cluster_id in enumerate(existing_ids, start=1)
             ]
         }
         locked_datalink = MagicMock()
@@ -139,18 +141,62 @@ class TestCreateDefaultAndGetDataLink:
         assert result is locked_datalink
         # Must assign a new dict rather than mutating original_config in place
         assert locked_datalink.pre_calculate_config is not original_config
-        assert len(original_config["cluster"]) == 5
-        assert len(locked_datalink.pre_calculate_config["cluster"]) == 10
-        assert {entry["cluster_id"] for entry in locked_datalink.pre_calculate_config["cluster"]} == {42}
+        assert len(original_config["cluster"]) == len(existing_ids)
+        assert locked_datalink.pre_calculate_config["cluster"] == original_config["cluster"] + [
+            {"cluster_id": cluster_id, "table_name": f"{RumGlobalTablePrefix.PRECALCULATE_VIEW}_auto_{number}"}
+            for number, cluster_id in enumerate(expected_ids, start=1)
+        ]
         locked_datalink.save.assert_called_once_with(update_fields=["pre_calculate_config"])
 
+    def test_create_default_uses_assignments_from_locked_datalink(self, mocker):
+        stale = DataLink(
+            bk_biz_id=0, pre_calculate_config={"cluster": [{"table_name": "shared_view", "cluster_id": 10}]}
+        )
+        current = RumPrecalculateStorage._build_default_clusters([42, 99, 10], ("view",))
+        locked = DataLink(bk_biz_id=0, pre_calculate_config={"cluster": current})
+        mocker.patch("rum.core.discover.precalculation.storage.transaction.atomic")
+        mocker.patch.object(DataLink.objects, "select_for_update").return_value.get.return_value = locked
+        mocker.patch.object(locked, "save")
 
-class TestListNodesNoShrunkRing:
-    def test_list_nodes_aborts_when_any_table_creation_fails(self):
-        cluster_infos = [
-            {"table_name": f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_{i + 1}", "cluster_id": 10}
-            for i in range(5)
+        result = RumPrecalculateStorage._create_default("session", stale)
+
+        assert result.pre_calculate_config["cluster"] == current + RumPrecalculateStorage._build_default_clusters(
+            [42, 99, 10], ("session",)
+        )
+
+
+class TestListNodes:
+    def test_each_table_uses_its_configured_es_client(self, mocker):
+        tables = [
+            {"table_name": "shared_view_1", "cluster_id": 10},
+            {"table_name": "shared_view_2", "cluster_id": 42},
+            {"table_name": "shared_view_3", "cluster_id": 99},
+            {"table_name": "shared_session_1", "cluster_id": 99},
         ]
+        link = DataLink(bk_biz_id=0, pre_calculate_config={"cluster": tables})
+        mocker.patch.object(DataLink, "get_data_link", return_value=link)
+        storages = [
+            MagicMock(table_id=entry["table_name"], storage_cluster_id=entry["cluster_id"]) for entry in tables[:3]
+        ]
+        mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=storages[::-1])
+
+        ring, clients, cluster_ids = RumPrecalculateStorage.list_nodes("view", need_client=True)
+
+        assert cluster_ids == {"10-shared_view_1": 10, "42-shared_view_2": 42, "99-shared_view_3": 99}
+        assert set(ring.nodes) == set(cluster_ids)
+        for storage in storages:
+            assert clients[f"{storage.storage_cluster_id}-{storage.table_id}"] is storage.get_client.return_value
+
+    def test_unavailable_cluster_does_not_shrink_the_ring(self, mocker):
+        tables = RumPrecalculateStorage._build_default_clusters([10, 11, 42], ("session",))
+        link = DataLink(bk_biz_id=0, pre_calculate_config={"cluster": tables})
+        mocker.patch.object(DataLink, "get_data_link", return_value=link)
+        create = mocker.patch.object(RumPrecalculateStorage, "create_storage_table")
+        assert RumPrecalculateStorage.list_nodes("session", need_client=False) == (None, None, None)
+        create.assert_not_called()
+
+    def test_list_nodes_aborts_when_any_table_creation_fails(self):
+        cluster_infos = RumPrecalculateStorage._build_default_clusters([10, 42, 99], ("session",))
 
         def fake_create(storage_id, table_name, table_kind):
             if table_name.endswith("_auto_3"):
@@ -171,10 +217,7 @@ class TestListNodesNoShrunkRing:
         assert id_mapping is None
 
     def test_list_nodes_aborts_when_any_client_fails(self):
-        cluster_infos = [
-            {"table_name": f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_{i + 1}", "cluster_id": 10}
-            for i in range(5)
-        ]
+        cluster_infos = RumPrecalculateStorage._build_default_clusters([10, 42, 99], ("session",))
         storages = []
         for idx, ci in enumerate(cluster_infos):
             st = MagicMock()
@@ -200,11 +243,12 @@ class TestListNodesNoShrunkRing:
 
 
 class TestPrecalculateFieldsUpdate:
-    def test_handle_fields_update_includes_global_datalink(self):
+    def test_handle_fields_update_reconciles_each_table_on_its_configured_cluster(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
+        tables = RumPrecalculateStorage._build_default_clusters([99, 10, 42], ("session",))
         global_datalink = SimpleNamespace(
             bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID,
-            pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": 99}]},
+            pre_calculate_config={"cluster": tables},
         )
         storage = SimpleNamespace(table_id=table_name, storage_cluster_id=10)
 
@@ -216,11 +260,16 @@ class TestPrecalculateFieldsUpdate:
                 return_value={"field_list": []},
                 create=True,
             ) as mock_query_rt,
+            patch.object(RumPrecalculateStorage, "create_storage_table") as create,
             patch.object(RumPrecalculateStorage, "update_result_table") as mock_update_rt,
         ):
             RumPrecalculateStorage.handle_fields_update("session")
 
         lookup.assert_called_once_with(GLOBAL_CONFIG_BK_BIZ_ID)
+        assert create.call_args_list == [
+            call(10, tables[1]["table_name"], "session"),
+            call(42, tables[2]["table_name"], "session"),
+        ]
         mock_query_rt.assert_called_once_with(table_id=table_name, bk_tenant_id=DEFAULT_TENANT_ID)
         mock_update_rt.assert_called_once_with(
             table_name=table_name,
@@ -353,17 +402,17 @@ class TestPrecalculateFieldsUpdate:
 
     def test_existing_apps_bootstrap_once_and_retry_missing_shard(self, mocker):
         mocker.patch.object(RumApplication.objects, "filter").return_value.exists.return_value = True
-        tables = RumPrecalculateStorage._build_default_clusters(10, ("view",))
+        tables = RumPrecalculateStorage._build_default_clusters([10], ("view",))
         link = DataLink(bk_biz_id=0, pre_calculate_config={"cluster": tables})
         mocker.patch.object(DataLink, "get_data_link", side_effect=[None, link])
         resolve = mocker.patch.object(RumPrecalculateStorage, "_create_default", return_value=link)
         mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=[])
         create = mocker.patch.object(
-            RumPrecalculateStorage, "create_storage_table", side_effect=[RuntimeError(), None, None, None, None]
+            RumPrecalculateStorage, "create_storage_table", side_effect=[RuntimeError(), None, None]
         )
         RumPrecalculateStorage.handle_fields_update("view")
         resolve.assert_called_once_with("view", None)
-        assert create.call_count == 5
+        assert create.call_count == 3
         ready = [SimpleNamespace(table_id=entry["table_name"], storage_cluster_id=10) for entry in tables[1:]]
         mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=ready)
         mocker.patch(

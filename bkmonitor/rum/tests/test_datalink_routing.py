@@ -169,12 +169,12 @@ def test_precalculation_data_id_uses_admin_space(mocker, settings):
     assert metadata.create_data_id.call_args.args[0]["bk_biz_id"] == 17
 
 
-def test_conflicting_global_clusters_do_not_trigger_storage_changes(mocker):
-    clusters = [{"table_name": "shared_view", "cluster_id": 1}, {"table_name": "shared_session", "cluster_id": 2}]
+def test_conflicting_clusters_for_the_same_table_do_not_trigger_storage_changes(mocker):
+    clusters = [{"table_name": "shared_view", "cluster_id": 1}, {"table_name": "shared_view", "cluster_id": 2}]
     link = DataLink(bk_biz_id=0, pre_calculate_config={"cluster": clusters})
     mocker.patch.object(DataLink, "get_data_link", return_value=link)
     storage = mocker.patch.object(ESStorage.objects, "filter")
-    with pytest.raises(ValueError, match="同一个 ES 集群"):
+    with pytest.raises(ValueError, match="分表名称重复"):
         RumPrecalculateStorage.handle_fields_update("view")
     storage.assert_not_called()
 

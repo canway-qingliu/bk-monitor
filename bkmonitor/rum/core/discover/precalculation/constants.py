@@ -13,7 +13,7 @@ RUM 预计算表（session / view）的 schema 与配置常量。
 - docs/pre/Precalculate-index-fields.md
 
 参考实现：
-- bkmonitor/apm/core/discover/precalculation/storage.py  PrecalculateStorage（5 张共享表 + RendezvousHash 路由）
+- bkmonitor/apm/core/discover/precalculation/storage.py  PrecalculateStorage（共享分表 + RendezvousHash 路由）
 - bkmonitor/constants/apm.py                            PrecalculateStorageConfig / ApmGlobalTablePrefix
 """
 
