@@ -9,6 +9,14 @@
 | View | `write_*_rum_global_view_precalculate_auto_*` | `SHA-256(租户与 View 身份):window_id` | 同一窗口的增量、最终快照覆盖同一文档，重开窗口独立保存 |
 | Session | `write_*_rum_global_session_precalculate_auto_*` | `SHA-256(租户与 Session 身份):window_id` | 同一窗口的增量、最终快照覆盖同一文档，重开窗口独立保存 |
 
+### 存储路由与巡检
+
+- 原始日志按应用显式指定的 ES、`RUM_APP_DEFAULT_ES_STORAGE_CLUSTER`、DataLink 的 ES、`RUM_ELASTICSEARCH_CLUSTER_ID`、业务所属租户的 Metadata `_default` ES 依次选择。仅在业务 DataLink 不存在时才取全局 DataLink。
+- View 和 Session 各使用一组全局共享分表（默认每组 3 张），只读取 `bk_biz_id=0` 的 DataLink。`pre_calculate_config.cluster` 中每个 `table_name` 可独立指定 `cluster_id`，分表可共用或分散到不同的 ES 集群。已有分表数量及映射不因默认值变化而改写。
+- 未配置分表时，依次使用全局 `elasticsearch_cluster_id`、`RUM_ELASTICSEARCH_CLUSTER_ID`、`system` 的 Metadata `_default` ES。仅配置了一类分表时，另一类默认按已有分表的配置顺序轮用集群。所有集群均须在 `system` 下可用，不使用触发创建的应用或业务的存储配置。
+- DataID 在 `system` 的监控管理空间（`BKAPP_ADMIN_BIZ_ID`）注册，结果表为全局表（`bk_biz_id=0`）。Metadata 通过 `query_router_config` 为同租户各空间按 `bk_biz_id` 过滤，包括管理空间。应用按 `bk_biz_id:app_name` 选分表，缺少节点时不缩减路由集合。
+- 后台创建应用数据源成功后检查共享表，每小时只巡检全局配置，补建缺表并同步字段和集群配置。查询以 `min_start_time` 为时间字段。
+
 ### 类型约定
 
 - 时间戳和耗时字段统一使用 `long`，数值单位为微秒（µs）；`date` 字段使用 `yyyy-MM-dd`。

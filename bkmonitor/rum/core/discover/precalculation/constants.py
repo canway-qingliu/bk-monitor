@@ -13,15 +13,13 @@ RUM 预计算表（session / view）的 schema 与配置常量。
 - docs/pre/Precalculate-index-fields.md
 
 参考实现：
-- bkmonitor/apm/core/discover/precalculation/storage.py  PrecalculateStorage（5 张共享表 + RendezvousHash 路由）
+- bkmonitor/apm/core/discover/precalculation/storage.py  PrecalculateStorage（共享分表 + RendezvousHash 路由）
 - bkmonitor/constants/apm.py                            PrecalculateStorageConfig / ApmGlobalTablePrefix
 """
 
 import copy
 
 from django.utils.translation import gettext_lazy as _
-
-from bkmonitor.utils.common_utils import count_md5
 
 _NESTED_OBJECT_FIELD_META: dict[str, tuple[str, str]] = {
     "attributes": ("dimension", "OTel 嵌套属性字段"),
@@ -111,8 +109,7 @@ class RumGlobalTablePrefix:
     - rum_global_session_precalculate_auto_{1..N}
     - rum_global_view_precalculate_auto_{1..N}
 
-    按 application_id rendezvous hash 路由到其中一张；
-    写入时 document_id = attributes.session.id / attributes.view.id（覆盖式 upsert）。
+    所有业务共享一套分表，按 bk_biz_id:app_name 做 Rendezvous Hash 路由。
     """
 
     PRECALCULATE_SESSION = "rum_global_session_precalculate"
@@ -262,6 +259,13 @@ class SessionSpecificField:
 # need_add_time=True 表示按时间范围指定具体日期的索引进行查询。
 RUM_PRECALCULATE_RESULT_TABLE_OPTION = {
     "need_add_time": True,
+    "time_field": {"name": CommonTimestampField.MIN_START_TIME, "type": "long", "unit": "microsecond"},
+    "query_router_config": {
+        "space_type": "all",
+        "filter_key": "bk_biz_id",
+        "filter_value": "bk_biz_id",
+        "exempt_owner": False,
+    },
 }
 
 
@@ -322,11 +326,29 @@ class RumPrecalculateStorageConfig:
         (CommonDimensionField.NETWORK_EFFECTIVE_TYPE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "有效网络质量"),
         (CommonDimensionField.CLOSED, FIELD_TYPE_BOOLEAN, TAG_DIMENSION, OPT_BOOLEAN, "是否为最终关闭快照"),
         (CommonDimensionField.IS_ACTIVE, FIELD_TYPE_BOOLEAN, TAG_DIMENSION, OPT_BOOLEAN, "是否仍处于活动窗口"),
-        (CommonDimensionField.WINDOW_STATUS, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "窗口状态（OPEN / CLOSED）"),
+        (
+            CommonDimensionField.WINDOW_STATUS,
+            FIELD_TYPE_STRING,
+            TAG_DIMENSION,
+            OPT_KEYWORD,
+            "窗口状态（OPEN / CLOSED）",
+        ),
         (CommonDimensionField.CLOSE_REASON, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "平台派生的窗口关闭原因"),
-        (CommonTimestampField.MIN_START_TIME, FIELD_TYPE_LONG, TAG_DIMENSION, OPT_LONG_US, "开始时间，View 取 view.started_at，Session 取会话内最早事件时间"),
+        (
+            CommonTimestampField.MIN_START_TIME,
+            FIELD_TYPE_LONG,
+            TAG_DIMENSION,
+            OPT_LONG_US,
+            "开始时间，View 取 view.started_at，Session 取会话内最早事件时间",
+        ),
         (CommonTimestampField.MAX_END_TIME, FIELD_TYPE_LONG, TAG_DIMENSION, OPT_LONG_US, "聚合对象内最晚事件时间"),
-        (CommonTimestampField.DATE, FIELD_TYPE_DATE, TAG_DIMENSION, OPT_DATE, "窗口首次事件确定的稳定 UTC 日期，格式 yyyy-MM-dd"),
+        (
+            CommonTimestampField.DATE,
+            FIELD_TYPE_DATE,
+            TAG_DIMENSION,
+            OPT_DATE,
+            "窗口首次事件确定的稳定 UTC 日期，格式 yyyy-MM-dd",
+        ),
     )
 
     # long / integer / double 指标
@@ -365,8 +387,20 @@ class RumPrecalculateStorageConfig:
         (ViewSpecificField.VIEW_NAME, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "View 名称"),
         (ViewSpecificField.VIEW_URL_TEMPLATE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "View URL 路径模板"),
         (ViewSpecificField.VIEW_LOADING_TYPE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "View 加载类型"),
-        (ViewSpecificField.VIEW_PREVIOUS_URL_TEMPLATE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "前一个 View URL 模板"),
-        (ViewSpecificField.VIEW_LOADING_TIME_SOURCE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "View 加载耗时来源"),
+        (
+            ViewSpecificField.VIEW_PREVIOUS_URL_TEMPLATE,
+            FIELD_TYPE_STRING,
+            TAG_DIMENSION,
+            OPT_KEYWORD,
+            "前一个 View URL 模板",
+        ),
+        (
+            ViewSpecificField.VIEW_LOADING_TIME_SOURCE,
+            FIELD_TYPE_STRING,
+            TAG_DIMENSION,
+            OPT_KEYWORD,
+            "View 加载耗时来源",
+        ),
         (ViewSpecificField.END_REASON, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "SDK 原始 view.end_reason"),
         (ViewSpecificField.VERSION, FIELD_TYPE_LONG, TAG_DIMENSION, OPT_LONG, "View 事件版本号"),
         (ViewSpecificField.FCP, FIELD_TYPE_LONG, TAG_METRIC, OPT_LONG_US, "FCP 指标 µs"),
@@ -378,8 +412,20 @@ class RumPrecalculateStorageConfig:
     # ============================================================
     _SESSION_SPECIFIC_FIELDS = (
         (SessionSpecificField.VIEW_COUNT, FIELD_TYPE_INT, TAG_METRIC, OPT_INT, "Session 内不同 view.id 的近似数量"),
-        (SessionSpecificField.ENTER_URL_TEMPLATE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "Session 入口 View URL 模板"),
-        (SessionSpecificField.EXIT_URL_TEMPLATE, FIELD_TYPE_STRING, TAG_DIMENSION, OPT_KEYWORD, "Session 退出 View URL 模板"),
+        (
+            SessionSpecificField.ENTER_URL_TEMPLATE,
+            FIELD_TYPE_STRING,
+            TAG_DIMENSION,
+            OPT_KEYWORD,
+            "Session 入口 View URL 模板",
+        ),
+        (
+            SessionSpecificField.EXIT_URL_TEMPLATE,
+            FIELD_TYPE_STRING,
+            TAG_DIMENSION,
+            OPT_KEYWORD,
+            "Session 退出 View URL 模板",
+        ),
     )
 
     # ============================================================
@@ -402,17 +448,6 @@ class RumPrecalculateStorageConfig:
         _VIEW_SPECIFIC_FIELDS,
     )
 
-    # Modify/CreateResultTable 与 QueryResultTable 接口返回的字段命名差异
-    RESULT_TABLE_FIELD_MAPPING = {
-        "field_name": "field_name",
-        "type": "field_type",
-        "tag": "tag",
-        "option": "option",
-    }
-
-    # 字段变更检测要关注的列
-    CHECK_UPDATE_FIELDS = ["field_name", "field_type", "tag", "option"]
-
     @classmethod
     def get_table_schema(cls, table_kind: str) -> list[dict]:
         if table_kind == "session":
@@ -421,18 +456,3 @@ class RumPrecalculateStorageConfig:
         if table_kind == "view":
             return copy.deepcopy(cls.VIEW_TABLE_SCHEMA)
         raise ValueError(_("未知的 RUM 预计算 table_kind: {}").format(table_kind))
-
-    @classmethod
-    def get_table_schema_md5(cls, table_kind: str) -> str:
-        import json
-
-        return count_md5(json.dumps(cls._exact_unique_data(cls.get_table_schema(table_kind)), sort_keys=True))
-
-    @classmethod
-    def _exact_unique_data(cls, data: list[dict]) -> dict[str, dict]:
-        res = {}
-        for i in data:
-            res[i["field_name"]] = {k: i.get(k) for k in cls.CHECK_UPDATE_FIELDS}
-        # 移除 time 字段（由公共 Emitter 统一补充，schema 检测不需要它）
-        res.pop(CommonTimestampField.TIME, None)
-        return res

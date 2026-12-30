@@ -12,24 +12,26 @@ from django.db import models
 
 from bkmonitor.utils.db import JsonField
 
-# 全局默认数据链路配置对应的业务 ID。保持与 rum/core/discover/precalculation/storage.py
-# 中同名常量一致；本模块独立定义以避免循环导入。
 GLOBAL_CONFIG_BK_BIZ_ID = 0
 
 
 class DataLink(models.Model):
     """
     数据链路配置
-    预计算数据存储配置数据格式: (可以将预计算数据存储不同集群中)
+    预计算只使用全局配置（bk_biz_id=0），所有业务共享分表，每张表可独立指定 ES 集群。
     {
         "cluster": [
             {
                 "cluster_id": 1,
-                "table_name": "xx"
+                "table_name": "rum_global_session_precalculate_auto_1"
             },
             {
                 "cluster_id": 2,
-                "table_name": "xx"
+                "table_name": "rum_global_session_precalculate_auto_2"
+            },
+            {
+                "cluster_id": 3,
+                "table_name": "rum_global_session_precalculate_auto_3"
             }
         ]
     }
@@ -43,13 +45,11 @@ class DataLink(models.Model):
     pre_calculate_config = JsonField("RUM 预计算数据存储配置", null=True)
 
     @classmethod
-    def get_data_link(cls, bk_biz_id):
+    def get_data_link(cls, bk_biz_id: int):
         data_link = cls.objects.filter(bk_biz_id=bk_biz_id).first()
-        if data_link:
+        if data_link or bk_biz_id == GLOBAL_CONFIG_BK_BIZ_ID:
             return data_link
-        # 取全局默认配置
-        data_link = cls.objects.filter(bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID).first()
-        return data_link
+        return cls.objects.filter(bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID).first()
 
     @classmethod
     def create_global(cls, **kwargs):

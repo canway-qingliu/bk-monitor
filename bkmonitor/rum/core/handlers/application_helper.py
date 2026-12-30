@@ -11,9 +11,9 @@ specific language governing permissions and limitations under the License.
 from django.conf import settings
 
 from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id
-from common.log import logger
+from constants.common import DEFAULT_TENANT_ID
 from core.drf_resource import resource
-from rum.constants import RUM_ELASTICSEARCH_CLUSTER_ID
+from rum.models.datalink import GLOBAL_CONFIG_BK_BIZ_ID, DataLink
 
 
 class RumApplicationHelper:
@@ -27,45 +27,42 @@ class RumApplicationHelper:
 
     @classmethod
     def get_default_cluster_id(cls, bk_biz_id, app_name=None):
-        """
-        获取默认 ES 集群 ID。
-        """
-        # 1. 全局 settings 配置
-        rum_es_cluster_id = RUM_ELASTICSEARCH_CLUSTER_ID
-        if rum_es_cluster_id:
-            return rum_es_cluster_id
+        """先取 DataLink，再回退到 RUM 兼容配置和 Metadata 默认集群。"""
+        datalink = DataLink.get_data_link(bk_biz_id)
+        if datalink and (datalink.elasticsearch_cluster_id or 0) > 0:
+            return datalink.elasticsearch_cluster_id
+        if (settings.RUM_ELASTICSEARCH_CLUSTER_ID or 0) > 0:
+            return settings.RUM_ELASTICSEARCH_CLUSTER_ID
 
-        # 2. 回退到 metadata 集群列表
-        try:
-            clusters = resource.metadata.query_cluster_info(
-                bk_tenant_id=bk_biz_id_to_bk_tenant_id(bk_biz_id),
-                cluster_type=cls.DEFAULT_CLUSTER_TYPE,
-                registered_system=settings.APP_CODE,
-            )
-            return next(
-                (
-                    i.get("cluster_config", {}).get("cluster_id")
-                    for i in clusters
-                    if i.get("cluster_config", {}).get("registered_system") == cls.DEFAULT_CLUSTER_NAME
-                ),
-                None,
-            )
-        except Exception as e:
-            logger.exception(f"[RumApplicationHelper] get_default_cluster_id failed: {e}")
-            return None
+        tenant_id = DEFAULT_TENANT_ID if bk_biz_id == GLOBAL_CONFIG_BK_BIZ_ID else bk_biz_id_to_bk_tenant_id(bk_biz_id)
+        clusters = resource.metadata.query_cluster_info(
+            bk_tenant_id=tenant_id,
+            cluster_type=cls.DEFAULT_CLUSTER_TYPE,
+            registered_system=settings.APP_CODE,
+        )
+        return next(
+            (
+                cluster["cluster_config"]["cluster_id"]
+                for cluster in clusters
+                if cluster.get("cluster_config", {}).get("registered_system") == cls.DEFAULT_CLUSTER_NAME
+            ),
+            None,
+        )
+
+    @classmethod
+    def resolve_app_cluster(cls, bk_biz_id: int, cluster_id: int | None = None) -> int:
+        for candidate in (cluster_id, settings.RUM_APP_DEFAULT_ES_STORAGE_CLUSTER):
+            if candidate and candidate > 0:
+                return candidate
+        cluster_id = cls.get_default_cluster_id(bk_biz_id)
+        if not cluster_id:
+            raise ValueError(f"RUM 未找到可用的 ES 集群，bk_biz_id={bk_biz_id}")
+        return cluster_id
 
     @classmethod
     def get_default_storage_config(cls, bk_biz_id, app_name=None):
-        """获取默认的 ES 存储配置, 同apm从全局配置获取"""
-        es_storage_cluster = settings.RUM_APP_DEFAULT_ES_STORAGE_CLUSTER
-
-        if not es_storage_cluster or es_storage_cluster == -1:
-            default_cluster_id = cls.get_default_cluster_id(bk_biz_id, app_name)
-            if default_cluster_id:
-                es_storage_cluster = default_cluster_id
-
         return {
-            "es_storage_cluster": es_storage_cluster,
+            "es_storage_cluster": cls.resolve_app_cluster(bk_biz_id),
             "es_retention": settings.RUM_APP_DEFAULT_ES_RETENTION,
             "es_number_of_replicas": settings.RUM_APP_DEFAULT_ES_REPLICAS,
             "es_shards": settings.RUM_APP_DEFAULT_ES_SHARDS,

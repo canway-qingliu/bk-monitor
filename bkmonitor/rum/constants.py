@@ -13,11 +13,8 @@ from django.conf import settings
 # 获取需要增加事务的DB链接名
 DATABASE_CONNECTION_NAME = getattr(settings, "BACKEND_DATABASE_NAME", "monitor_api")
 
-# RUM 全局数据链路配置（替代 APM 的 DataLink 模型，从 Django settings 中读取）
 # kafka 集群 ID，创建 data_id 时作为 mq_cluster 参数
 RUM_KAFKA_CLUSTER_ID = getattr(settings, "RUM_KAFKA_CLUSTER_ID", None)
-# ES 集群 ID，创建 RumDataSource 结果表时作为默认存储集群
-RUM_ELASTICSEARCH_CLUSTER_ID = getattr(settings, "RUM_ELASTICSEARCH_CLUSTER_ID", None)
 
 
 class ApdexConfigKey:
