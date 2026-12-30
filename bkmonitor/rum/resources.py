@@ -16,7 +16,6 @@ from rest_framework.exceptions import ValidationError
 
 from bkm_space.api import SpaceApi
 from bkmonitor.utils.request import get_request_tenant_id, get_request_username
-from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id
 from core.drf_resource import Resource
 from core.drf_resource.exceptions import CustomException
 from rum.core.handlers.application_helper import RumApplicationHelper
@@ -45,19 +44,15 @@ class CreateApplicationResource(Resource):
         es_storage_config = DatasourceConfigRequestSerializer(label="数据源配置", required=False, allow_null=True)
 
     def perform_request(self, validated_data):
-        bk_tenant_id = bk_biz_id_to_bk_tenant_id(validated_data["bk_biz_id"])
-        request_tenant = validated_data.get("bk_tenant_id") or get_request_tenant_id()
-        if request_tenant != bk_tenant_id:
-            raise ValidationError(_("业务与当前租户不匹配"))
         datasource_options = validated_data.get("es_storage_config")
         if not datasource_options:
             datasource_options = RumApplicationHelper.get_default_storage_config(
                 validated_data["bk_biz_id"], validated_data["app_name"]
             )
-        else:
-            datasource_options["es_storage_cluster"] = RumApplicationHelper.resolve_app_cluster(
-                validated_data["bk_biz_id"], bk_tenant_id, datasource_options["es_storage_cluster"]
-            )
+
+        bk_tenant_id = validated_data.get("bk_tenant_id")
+        if not bk_tenant_id:
+            bk_tenant_id = get_request_tenant_id()
 
         return RumApplication.create_application(
             bk_tenant_id=bk_tenant_id,

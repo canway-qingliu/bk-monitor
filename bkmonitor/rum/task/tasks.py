@@ -23,8 +23,6 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
     """
     异步创建 RUM 应用数据源
     """
-    from rum.core.handlers.application_helper import tenant_context
-
     try:
         application = RumApplication.objects.get(id=application_id)
     except RumApplication.DoesNotExist:
@@ -32,8 +30,7 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
         return
 
     try:
-        with tenant_context(application.bk_tenant_id):
-            application.apply_datasource(es_storage_config)
+        application.apply_datasource(es_storage_config)
         logger.info(
             f"[create_application_async] application: {application.bk_biz_id}-{application.app_name} "
             f"datasource created successfully"

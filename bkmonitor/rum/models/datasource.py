@@ -362,12 +362,14 @@ class RumDataSource(RumDataSourceConfigBase):
         }
 
         # 获取集群信息，处理冷热集群
+        cluster_info_list = api.metadata.query_cluster_info(
+            bk_tenant_id=bk_tenant_id,
+            cluster_id=es_storage_cluster,
+            cluster_type="elasticsearch",
+        )
+        if not cluster_info_list:
+            raise ValueError(f"RUM ES 集群不可用，cluster_id={es_storage_cluster}")
         try:
-            cluster_info_list = api.metadata.query_cluster_info(
-                bk_tenant_id=bk_tenant_id,
-                cluster_id=es_storage_cluster,
-                cluster_type="elasticsearch",
-            )
             cluster_info = cluster_info_list[0]
             custom_option = json.loads(cluster_info["cluster_config"].get("custom_option"))
             hot_warm_config = custom_option.get("hot_warm_config", {})
@@ -462,17 +464,17 @@ class RumDataSource(RumDataSourceConfigBase):
 
     @cached_property
     def retention(self):
-        return self.storage.retention
+        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).values_list(
+            "retention", flat=True
+        )[0]
 
     @cached_property
     def es_client(self):
-        return self.storage.get_client()
+        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).first().get_client()
 
     @cached_property
     def storage(self):
-        return metadata_models.ESStorage.objects.filter(
-            bk_tenant_id=bk_biz_id_to_bk_tenant_id(self.bk_biz_id), table_id=self.result_table_id
-        ).first()
+        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).first()
 
     @classmethod
     def stop(cls, bk_biz_id, app_name):
