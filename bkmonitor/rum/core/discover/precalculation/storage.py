@@ -11,6 +11,7 @@ specific language governing permissions and limitations under the License.
 
 import datetime
 import logging
+from contextlib import contextmanager
 from typing import Any
 
 from django.conf import settings
@@ -20,6 +21,7 @@ from django.utils.translation import gettext_lazy as _
 
 from apm.core.discover.precalculation.storage import RendezvousHash
 from apm.utils.base import rt_id_to_index
+from bkmonitor.utils.tenant import get_local_tenant_id, set_local_tenant_id
 from bkmonitor.utils.user import get_global_user
 from constants.common import DEFAULT_TENANT_ID
 from constants.data_source import DataSourceLabel, DataTypeLabel
@@ -36,6 +38,16 @@ from rum.models import RumApplication
 from rum.models.datalink import GLOBAL_CONFIG_BK_BIZ_ID, DataLink
 
 logger = logging.getLogger("rum")
+
+
+@contextmanager
+def _global_storage_context():
+    previous = get_local_tenant_id()
+    try:
+        set_local_tenant_id(DEFAULT_TENANT_ID)
+        yield
+    finally:
+        set_local_tenant_id(previous)
 
 
 class RumPrecalculateStorage:
@@ -70,7 +82,7 @@ class RumPrecalculateStorage:
         self.app_name = app_name
         self.table_kind = table_kind
 
-        self.hash_ring, self.node_mapping, self.id_mapping = self.list_nodes(bk_biz_id, table_kind, need_client)
+        self.hash_ring, self.node_mapping, self.id_mapping = self.list_nodes(table_kind, need_client)
         (
             self.search_index_name,
             self.save_index_name,
@@ -82,24 +94,26 @@ class RumPrecalculateStorage:
         self.is_valid = self.storage_cluster_id is not None
 
     @classmethod
-    def ensure_for_application(cls, application: RumApplication) -> None:
+    def ensure_global_storage(cls) -> None:
         for table_kind in cls.TABLE_KINDS:
             try:
-                cls.list_nodes(application.bk_biz_id, table_kind, need_client=False)
+                cls.list_nodes(table_kind, need_client=False)
             except Exception:
-                logger.exception("[RumPrecalculateStorage] 初始化 %s 失败，app=%s", table_kind, application.pk)
+                logger.exception("[RumPrecalculateStorage] 初始化全局 %s 分表失败", table_kind)
 
     @staticmethod
     def _es_cluster_ids() -> set[int]:
         clusters = ClusterInfo.objects.filter(bk_tenant_id=DEFAULT_TENANT_ID, cluster_type=ClusterInfo.TYPE_ES)
         return set(clusters.values_list("cluster_id", flat=True))
 
-    @classmethod
-    def _has_table_kind_config(cls, datalink: DataLink | None, table_kind: str) -> bool:
+    @staticmethod
+    def _global_clusters(datalink: DataLink | None) -> list[dict[str, Any]]:
         if not datalink or not datalink.pre_calculate_config:
-            return False
-        cluster_infos = datalink.pre_calculate_config.get("cluster") or []
-        return any(table_kind in ci.get("table_name", "") for ci in cluster_infos)
+            return []
+        clusters = datalink.pre_calculate_config.get("cluster") or []
+        if len({entry["cluster_id"] for entry in clusters}) > 1:
+            raise ValueError("RUM 全局预计算分表必须使用同一个 ES 集群")
+        return clusters
 
     @classmethod
     def _get_effective_table_schema(cls, table_kind: str) -> list[dict[str, Any]]:
@@ -111,9 +125,7 @@ class RumPrecalculateStorage:
         return [field for field in fields if field["field_name"] != "time"]
 
     @classmethod
-    def _build_default_clusters(
-        cls, storage_id: int, table_kinds: tuple[str, ...], scope: int = GLOBAL_CONFIG_BK_BIZ_ID
-    ) -> list[dict[str, Any]]:
+    def _build_default_clusters(cls, storage_id: int, table_kinds: tuple[str, ...]) -> list[dict[str, Any]]:
         clusters: list[dict[str, Any]] = []
         for kind in table_kinds:
             table_prefix = (
@@ -121,8 +133,6 @@ class RumPrecalculateStorage:
                 if kind == "session"
                 else RumGlobalTablePrefix.PRECALCULATE_VIEW
             )
-            if scope != GLOBAL_CONFIG_BK_BIZ_ID:
-                table_prefix += f"_biz_{scope}" if scope > 0 else f"_space_{-scope}"
             for index in range(cls.DEFAULT_STORAGE_DISPERSED_COUNT):
                 clusters.append(
                     {
@@ -155,45 +165,42 @@ class RumPrecalculateStorage:
         )
 
     @classmethod
-    def get_datalink_or_none(cls, bk_biz_id: int, table_kind: str) -> DataLink | None:
+    def get_datalink_or_none(cls, table_kind: str) -> DataLink | None:
         if table_kind not in cls.TABLE_KINDS:
             raise ValueError(_("table_kind 必须是 session 或 view"))
-        datalink = DataLink.get_data_link(bk_biz_id)
-        if cls._has_table_kind_config(datalink, table_kind):
+        datalink = DataLink.get_data_link(GLOBAL_CONFIG_BK_BIZ_ID)
+        if any(table_kind in entry["table_name"] for entry in cls._global_clusters(datalink)):
             return datalink
-        return cls._create_default(bk_biz_id, table_kind, datalink)
+        if not RumApplication.objects.filter(is_enabled=True).exists():
+            return None
+        return cls._create_default(table_kind, datalink)
 
     @classmethod
-    def fetch_cluster_simple_infos(cls, bk_biz_id: int, table_kind: str) -> list[dict[str, Any]]:
-        """业务下所有 RUM 预计算分表的 (table_name, cluster_id) 列表。"""
-        datalink = cls.get_datalink_or_none(bk_biz_id, table_kind)
-        if not datalink:
-            return []
-        cluster_infos: list[dict[str, Any]] = datalink.pre_calculate_config.get("cluster") or []
-        if not cluster_infos:
-            logger.warning("[RumPrecalculateStorage] empty pre_calculate clusters, bk_biz_id -> %s", bk_biz_id)
-            return []
+    def fetch_cluster_simple_infos(cls, table_kind: str) -> list[dict[str, Any]]:
+        """返回全局预计算分表，业务仅参与分表内的路由。"""
+        datalink = cls.get_datalink_or_none(table_kind)
         return [
             {"table_name": ci["table_name"], "cluster_id": ci["cluster_id"]}
-            for ci in cluster_infos
+            for ci in cls._global_clusters(datalink)
             if table_kind in ci["table_name"]
         ]
 
     @classmethod
-    def fetch_result_table_ids(cls, bk_biz_id: int, table_kind: str) -> list[str]:
-        return [info["table_name"] for info in cls.fetch_cluster_simple_infos(bk_biz_id, table_kind)]
+    def fetch_result_table_ids(cls, table_kind: str) -> list[str]:
+        return [info["table_name"] for info in cls.fetch_cluster_simple_infos(table_kind)]
 
     @classmethod
-    def list_nodes(cls, bk_biz_id: int, table_kind: str, need_client: bool):
+    @_global_storage_context()
+    def list_nodes(cls, table_kind: str, need_client: bool):
         """构造 hash_ring + node/cluster mapping。"""
-        cluster_infos = cls.fetch_cluster_simple_infos(bk_biz_id, table_kind)
+        cluster_infos = cls.fetch_cluster_simple_infos(table_kind)
         if not cluster_infos:
             return None, None, None
 
         table_ids: list[str] = [ci["table_name"] for ci in cluster_infos]
         cluster_ids = {info["cluster_id"] for info in cluster_infos}
         if not cluster_ids.issubset(cls._es_cluster_ids()) or len(set(table_ids)) != len(table_ids):
-            logger.error("[RumPrecalculateStorage] invalid storage configuration: %s %s", bk_biz_id, table_kind)
+            logger.error("[RumPrecalculateStorage] invalid global storage configuration: %s", table_kind)
             return None, None, None
         table_storage_mapping = {
             _storage.table_id: _storage
@@ -213,7 +220,6 @@ class RumPrecalculateStorage:
             if table_name not in table_storage_mapping:
                 try:
                     storage = cls.create_storage_table(
-                        bk_biz_id=bk_biz_id,
                         storage_id=cluster_id,
                         table_name=table_name,
                         table_kind=table_kind,
@@ -254,9 +260,8 @@ class RumPrecalculateStorage:
 
         if has_error or not nodes or not node_mapping or not id_mapping:
             logger.error(
-                "[RumPrecalculateStorage] incomplete storage nodes(bk_biz_id: %s, table_kind: %s, ready: %d/%d), "
+                "[RumPrecalculateStorage] incomplete storage nodes(table_kind: %s, ready: %d/%d), "
                 "abort building hash ring to avoid routing drift",
-                bk_biz_id,
                 table_kind,
                 len(nodes),
                 len(cluster_infos),
@@ -266,32 +271,38 @@ class RumPrecalculateStorage:
         return RendezvousHash(nodes), node_mapping, id_mapping
 
     @classmethod
-    def _create_default(cls, bk_biz_id: int, table_kind: str, datalink: DataLink | None) -> DataLink | None:
-        """当预计算配置不存在或缺失对应 table_kind 时，基于默认存储初始化配置。"""
-        default_storage_id = RumApplicationHelper.get_default_cluster_id(bk_biz_id)
+    def _create_default(cls, table_kind: str, datalink: DataLink | None) -> DataLink | None:
+        """首次使用全局默认 ES；补齐另一类分表时复用已有的全局预计算集群。"""
+        clusters = cls._global_clusters(datalink)
+        default_storage_id = (
+            clusters[0]["cluster_id"]
+            if clusters
+            else RumApplicationHelper.get_default_cluster_id(GLOBAL_CONFIG_BK_BIZ_ID)
+        )
         if not default_storage_id or default_storage_id not in cls._es_cluster_ids():
-            logger.warning("[PreCalculate] no available default storage, skip create config, bk_biz_id=%s", bk_biz_id)
+            logger.warning("[PreCalculate] no available global storage, skip create config")
             return None
 
         if datalink is None:
             default_config = {"cluster": cls._build_default_clusters(default_storage_id, cls.TABLE_KINDS)}
             datalink = DataLink.create_global(pre_calculate_config=default_config)
-            if cls._has_table_kind_config(datalink, table_kind):
+            if any(table_kind in entry["table_name"] for entry in cls._global_clusters(datalink)):
                 return datalink
 
         with transaction.atomic(using=DATABASE_CONNECTION_NAME):
-            locked_datalink = DataLink.objects.select_for_update().get(pk=datalink.pk)
-            if cls._has_table_kind_config(locked_datalink, table_kind):
+            locked_datalink = DataLink.objects.select_for_update().get(bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID)
+            current_clusters = cls._global_clusters(locked_datalink)
+            if any(table_kind in entry["table_name"] for entry in current_clusters):
                 return locked_datalink
             current_config = dict(locked_datalink.pre_calculate_config or {})
-            current_clusters = list(current_config.get("cluster") or [])
-            new_items = cls._build_default_clusters(default_storage_id, (table_kind,), locked_datalink.bk_biz_id)
+            storage_id = current_clusters[0]["cluster_id"] if current_clusters else default_storage_id
+            new_items = cls._build_default_clusters(storage_id, (table_kind,))
             locked_datalink.pre_calculate_config = {**current_config, "cluster": current_clusters + new_items}
             locked_datalink.save(update_fields=["pre_calculate_config"])
             return locked_datalink
 
     @classmethod
-    def create_data_id(cls, bk_biz_id: int, table_name: str):
+    def create_data_id(cls, table_name: str):
         sources = DataSource.objects.filter(data_name=table_name, bk_tenant_id=DEFAULT_TENANT_ID)
         existing = sources.first()
         if existing:
@@ -302,7 +313,7 @@ class RumPrecalculateStorage:
             instance = resource.metadata.create_data_id(
                 {
                     "bk_tenant_id": DEFAULT_TENANT_ID,
-                    "bk_biz_id": bk_biz_id,
+                    "bk_biz_id": settings.BKAPP_ADMIN_BIZ_ID,
                     "data_name": table_name,
                     "operator": get_global_user(bk_tenant_id=DEFAULT_TENANT_ID),
                     "data_description": "rum_precalculate",
@@ -355,19 +366,20 @@ class RumPrecalculateStorage:
         }
 
     @classmethod
-    def create_storage_table(cls, bk_biz_id: int, storage_id: int, table_name: str, table_kind: str):
+    def create_storage_table(cls, storage_id: int, table_name: str, table_kind: str):
         storages = ESStorage.objects.filter(table_id=table_name, bk_tenant_id=DEFAULT_TENANT_ID)
         existing_storage = storages.first()
         if existing_storage:
             logger.info("[RumPrecalculateStorage] storage table already exists -> %s", table_name)
             return existing_storage
 
-        bk_data_id = cls.create_data_id(bk_biz_id=bk_biz_id, table_name=table_name)
+        bk_data_id = cls.create_data_id(table_name=table_name)
         try:
             resource.metadata.create_result_table(
                 {
                     **cls._table_params(table_name, table_kind),
                     "bk_data_id": bk_data_id,
+                    "bk_biz_id": GLOBAL_CONFIG_BK_BIZ_ID,
                     "is_enable": True,
                     "table_name_zh": f"RUM预计算结果表: {table_name}",
                     "is_custom_table": True,
@@ -418,45 +430,6 @@ class RumPrecalculateStorage:
         return f"write_{datetime.datetime.now().strftime('%Y%m%d')}_{index_name}"
 
     @classmethod
-    def _configured_links(cls, table_kind: str):
-        """按业务去重，为存量应用和初始化失败的应用补齐缺少的配置。"""
-        links = {link.bk_biz_id: link for link in DataLink.objects.all()}
-        businesses = RumApplication.objects.filter(is_enabled=True).values_list("bk_biz_id", flat=True).distinct()
-        for biz_id in businesses:
-            try:
-                datalink = links.get(biz_id, links.get(GLOBAL_CONFIG_BK_BIZ_ID))
-                if cls._has_table_kind_config(datalink, table_kind):
-                    continue
-                link = cls.get_datalink_or_none(biz_id, table_kind)
-                if link:
-                    links[link.bk_biz_id] = link
-            except Exception:
-                logger.exception("[RumPrecalculateStorage] 补齐配置失败 biz=%s", biz_id)
-        return links.values()
-
-    @classmethod
-    def _targets(cls, table_kind: str) -> dict[str, tuple[int, int]]:
-        """同名表仅巡检一次，集群配置冲突时不自动切群。"""
-        targets: dict[str, tuple[int, int]] = {}
-        conflicts = set()
-        for link in cls._configured_links(table_kind):
-            try:
-                for entry in (link.pre_calculate_config or {}).get("cluster") or []:
-                    table_name = entry["table_name"]
-                    if table_kind not in table_name or table_name in conflicts:
-                        continue
-                    cluster_id = entry["cluster_id"]
-                    if table_name in targets and targets[table_name][1] != cluster_id:
-                        conflicts.add(table_name)
-                        del targets[table_name]
-                        logger.error("[RumPrecalculateStorage] 分表配置冲突 table=%s", table_name)
-                    else:
-                        targets[table_name] = (link.bk_biz_id, cluster_id)
-            except (AttributeError, KeyError, TypeError):
-                logger.exception("[RumPrecalculateStorage] 无效配置 biz=%s", link.bk_biz_id)
-        return targets
-
-    @classmethod
     def _schema_matches(cls, info: dict, table_kind: str) -> bool:
         fields = {field["field_name"]: field for field in info["field_list"]}
         time_field = fields.pop("time", {})
@@ -471,10 +444,9 @@ class RumPrecalculateStorage:
         }
 
     @classmethod
+    @_global_storage_context()
     def handle_fields_update(cls, table_kind: str):
-        if table_kind not in cls.TABLE_KINDS:
-            raise ValueError(_("table_kind 必须是 session 或 view"))
-        tables = cls._targets(table_kind)
+        tables = {entry["table_name"]: entry["cluster_id"] for entry in cls.fetch_cluster_simple_infos(table_kind)}
         if not tables:
             return
         valid_ids = cls._es_cluster_ids()
@@ -482,13 +454,13 @@ class RumPrecalculateStorage:
             storage.table_id: storage
             for storage in ESStorage.objects.filter(bk_tenant_id=DEFAULT_TENANT_ID, table_id__in=list(tables))
         }
-        for table_name, (biz_id, cluster_id) in tables.items():
+        for table_name, cluster_id in tables.items():
             try:
                 if cluster_id not in valid_ids:
                     raise ValueError(f"预计算 ES 集群不可用：{cluster_id}")
                 storage = storages.get(table_name)
                 if not storage:
-                    cls.create_storage_table(biz_id, cluster_id, table_name, table_kind)
+                    cls.create_storage_table(cluster_id, table_name, table_kind)
                     continue
                 info = resource.metadata.query_result_table_source(table_id=table_name, bk_tenant_id=DEFAULT_TENANT_ID)
                 if storage.storage_cluster_id != cluster_id or not cls._schema_matches(info, table_kind):

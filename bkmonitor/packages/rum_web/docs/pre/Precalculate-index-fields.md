@@ -11,10 +11,10 @@
 
 ### 存储路由与巡检
 
-- 与 APM 一样，`DataLink` 按 `bk_biz_id` 查找，仅在业务配置不存在时使用全局配置（`bk_biz_id=0`），不按字段回退。
-- 原始数据优先使用应用显式指定的 ES，未指定时依次查找 `RUM_APP_DEFAULT_ES_STORAGE_CLUSTER`、所选 DataLink 的 ES、`RUM_ELASTICSEARCH_CLUSTER_ID`、业务所属租户的 Metadata `_default` ES。
-- View 和 Session 的预计算表统一归 `system`，不按应用租户拆分。所选 DataLink 缺少某类分表时，从 DataLink 开始查找 ES，集群须能在 `system` 下使用。默认每类 5 张分表，业务独立建表时在 `_auto_` 前追加 `_biz_<业务 ID>` 或 `_space_<空间 ID>`。按 `bk_biz_id:app_name` 选择分表，缺少节点时不缩减路由集合。
-- 后台创建应用数据源成功后初始化预计算存储。每小时按表名巡检，补建缺表并同步字段和集群配置；同名表指向不同集群时跳过该表。查询以 `min_start_time` 为时间字段。
+- 原始日志按应用显式指定的 ES、`RUM_APP_DEFAULT_ES_STORAGE_CLUSTER`、DataLink 的 ES、`RUM_ELASTICSEARCH_CLUSTER_ID`、业务所属租户的 Metadata `_default` ES 依次选择。仅在业务 DataLink 不存在时才取全局 DataLink。
+- View 和 Session 各使用一组全局共享分表（默认每组 5 张），只读取 `bk_biz_id=0` 的 DataLink。首次初始化依次使用全局 `elasticsearch_cluster_id`、`RUM_ELASTICSEARCH_CLUSTER_ID`、`system` 的 Metadata `_default` ES。不使用触发创建的应用或业务的存储配置。补齐缺少的分表类型时复用已有的全局预计算集群，不自动合并多个集群的配置。
+- DataID 在 `system` 的监控管理空间（`BKAPP_ADMIN_BIZ_ID`）注册，结果表为全局表（`bk_biz_id=0`）。Metadata 通过 `query_router_config` 为同租户各空间按 `bk_biz_id` 过滤，包括管理空间。应用按 `bk_biz_id:app_name` 选分表，缺少节点时不缩减路由集合。
+- 后台创建应用数据源成功后检查共享表，每小时只巡检全局配置，补建缺表并同步字段和集群配置。查询以 `min_start_time` 为时间字段。
 
 ### 类型约定
 

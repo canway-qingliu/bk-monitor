@@ -109,7 +109,7 @@ class RumGlobalTablePrefix:
     - rum_global_session_precalculate_auto_{1..N}
     - rum_global_view_precalculate_auto_{1..N}
 
-    在当前租户内按 bk_biz_id:app_name 做 Rendezvous Hash 路由。
+    所有业务共享一套分表，按 bk_biz_id:app_name 做 Rendezvous Hash 路由。
     """
 
     PRECALCULATE_SESSION = "rum_global_session_precalculate"
@@ -260,6 +260,12 @@ class SessionSpecificField:
 RUM_PRECALCULATE_RESULT_TABLE_OPTION = {
     "need_add_time": True,
     "time_field": {"name": CommonTimestampField.MIN_START_TIME, "type": "long", "unit": "microsecond"},
+    "query_router_config": {
+        "space_type": "all",
+        "filter_key": "bk_biz_id",
+        "filter_value": "bk_biz_id",
+        "exempt_owner": False,
+    },
 }
 
 

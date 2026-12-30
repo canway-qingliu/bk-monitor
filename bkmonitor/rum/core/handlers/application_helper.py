@@ -11,8 +11,9 @@ specific language governing permissions and limitations under the License.
 from django.conf import settings
 
 from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id
+from constants.common import DEFAULT_TENANT_ID
 from core.drf_resource import resource
-from rum.models.datalink import DataLink
+from rum.models.datalink import GLOBAL_CONFIG_BK_BIZ_ID, DataLink
 
 
 class RumApplicationHelper:
@@ -33,8 +34,9 @@ class RumApplicationHelper:
         if (settings.RUM_ELASTICSEARCH_CLUSTER_ID or 0) > 0:
             return settings.RUM_ELASTICSEARCH_CLUSTER_ID
 
+        tenant_id = DEFAULT_TENANT_ID if bk_biz_id == GLOBAL_CONFIG_BK_BIZ_ID else bk_biz_id_to_bk_tenant_id(bk_biz_id)
         clusters = resource.metadata.query_cluster_info(
-            bk_tenant_id=bk_biz_id_to_bk_tenant_id(bk_biz_id),
+            bk_tenant_id=tenant_id,
             cluster_type=cls.DEFAULT_CLUSTER_TYPE,
             registered_system=settings.APP_CODE,
         )

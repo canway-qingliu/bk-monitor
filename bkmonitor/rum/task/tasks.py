@@ -49,7 +49,7 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
     try:
         from rum.core.discover.precalculation.storage import RumPrecalculateStorage
 
-        RumPrecalculateStorage.ensure_for_application(application)
+        RumPrecalculateStorage.ensure_global_storage()
     except Exception:
         logger.exception("[RumPrecalculateStorage] 初始化失败，等待巡检补建，application_id=%s", application_id)
 
