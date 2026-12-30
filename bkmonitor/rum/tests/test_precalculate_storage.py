@@ -11,10 +11,19 @@ specific language governing permissions and limitations under the License.
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
-from rum.core.discover.precalculation.constants import RumGlobalTablePrefix, RumPrecalculateStorageConfig
+import pytest
+
+from bkmonitor.utils.tenant import get_local_tenant_id
+from metadata.models import DataSourceResultTable
+from rum.core.discover.precalculation.constants import (
+    RUM_PRECALCULATE_RESULT_TABLE_OPTION,
+    RumGlobalTablePrefix,
+)
 from rum.core.discover.precalculation.storage import GLOBAL_CONFIG_BK_BIZ_ID, RumPrecalculateStorage
+from rum.core.handlers.application_helper import RumApplicationHelper
+from rum.models import RumApplication
 from rum.models.datalink import DataLink
 
 
@@ -27,16 +36,17 @@ class TestWorkerCrontabRegistration:
 
 
 class TestDataLinkModel:
-    def test_bk_biz_id_is_unique(self):
-        field = DataLink._meta.get_field("bk_biz_id")
-        assert field.unique is True
+    def test_bk_biz_id_is_unique_within_tenant(self):
+        assert not DataLink._meta.get_field("bk_biz_id").unique
+        assert ("bk_tenant_id", "bk_biz_id") in DataLink._meta.unique_together
 
     def test_create_global_uses_get_or_create(self):
         fake_datalink = SimpleNamespace(bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID, pre_calculate_config={"cluster": []})
         with patch.object(DataLink.objects, "get_or_create", return_value=(fake_datalink, True)) as mock_get_or_create:
-            result = DataLink.create_global(pre_calculate_config={"cluster": []})
+            result = DataLink.create_global(bk_tenant_id="tenant_a", pre_calculate_config={"cluster": []})
         assert result is fake_datalink
         mock_get_or_create.assert_called_once_with(
+            bk_tenant_id="tenant_a",
             bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID,
             defaults={"pre_calculate_config": {"cluster": []}},
         )
@@ -54,10 +64,10 @@ class TestCreateDefaultAndGetDataLink:
             },
         )
         with (
-            patch.object(DataLink, "get_data_link", return_value=existing),
+            patch.object(DataLink, "get_data_links", return_value=[DataLink(bk_biz_id=2), existing]),
             patch.object(RumPrecalculateStorage, "_create_default") as mock_create_default,
         ):
-            result = RumPrecalculateStorage.get_datalink_or_none(bk_biz_id=2, table_kind="session")
+            result = RumPrecalculateStorage.get_datalink_or_none(2, "session", "tenant_a")
 
         assert result is existing
         mock_create_default.assert_not_called()
@@ -70,12 +80,13 @@ class TestCreateDefaultAndGetDataLink:
             return SimpleNamespace(pk=1, bk_biz_id=0, pre_calculate_config=kwargs["pre_calculate_config"])
 
         with (
-            patch("rum.core.discover.precalculation.storage.RumApplicationHelper.get_default_cluster_id", return_value=42),
+            patch.object(RumApplicationHelper, "get_default_cluster_id", return_value=42),
             patch.object(DataLink, "create_global", side_effect=fake_create_global) as mock_create_global,
         ):
-            result = RumPrecalculateStorage._create_default(bk_biz_id=2, table_kind="session", datalink=None)
+            result = RumPrecalculateStorage._create_default(2, "session", None, "tenant_a")
 
         mock_create_global.assert_called_once()
+        assert captured["bk_tenant_id"] == "tenant_a"
         clusters = captured["pre_calculate_config"]["cluster"]
         assert len(clusters) == RumPrecalculateStorage.DEFAULT_STORAGE_DISPERSED_COUNT * 2
         session_tables = [c for c in clusters if "session" in c["table_name"]]
@@ -93,18 +104,20 @@ class TestCreateDefaultAndGetDataLink:
         }
         locked_datalink = MagicMock()
         locked_datalink.pk = 7
+        locked_datalink.bk_biz_id = 0
         locked_datalink.pre_calculate_config = original_config
 
         qs_mock = MagicMock()
         qs_mock.get.return_value = locked_datalink
 
         with (
-            patch("rum.core.discover.precalculation.storage.RumApplicationHelper.get_default_cluster_id", return_value=42),
+            patch.object(RumApplicationHelper, "get_default_cluster_id", return_value=42),
             patch("rum.core.discover.precalculation.storage.transaction.atomic", return_value=nullcontext()),
             patch.object(DataLink.objects, "select_for_update", return_value=qs_mock),
         ):
-            result = RumPrecalculateStorage._create_default(bk_biz_id=2, table_kind="view", datalink=locked_datalink)
+            result = RumPrecalculateStorage._create_default(2, "view", locked_datalink, "tenant_a")
 
+        qs_mock.get.assert_called_once_with(pk=7, bk_tenant_id="tenant_a")
         assert result is locked_datalink
         # Must assign a new dict rather than mutating original_config in place
         assert locked_datalink.pre_calculate_config is not original_config
@@ -114,6 +127,12 @@ class TestCreateDefaultAndGetDataLink:
 
 
 class TestListNodesNoShrunkRing:
+    @pytest.fixture(autouse=True)
+    def es_clusters(self, mocker):
+        clusters = mocker.patch.object(RumApplicationHelper, "es_clusters")
+        clusters.return_value.values_list.return_value = [10]
+        return clusters
+
     def test_list_nodes_aborts_when_any_table_creation_fails(self):
         cluster_infos = [
             {"table_name": f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_{i + 1}", "cluster_id": 10}
@@ -168,9 +187,18 @@ class TestListNodesNoShrunkRing:
 
 
 class TestMultiTenantAndFieldsUpdate:
+    @pytest.fixture(autouse=True)
+    def businesses(self, mocker):
+        apps = mocker.patch.object(RumApplication.objects, "filter")
+        apps.return_value.values_list.return_value.distinct.return_value = []
+        clusters = mocker.patch.object(RumApplicationHelper, "es_clusters")
+        clusters.return_value.values_list.return_value = [10, 99]
+        return apps.return_value.values_list.return_value.distinct
+
     def test_handle_fields_update_includes_global_datalink_and_propagates_tenant(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
         global_datalink = SimpleNamespace(
+            bk_tenant_id="tenant_a",
             bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID,
             pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": 99}]},
         )
@@ -196,12 +224,14 @@ class TestMultiTenantAndFieldsUpdate:
             bk_tenant_id="tenant_a",
         )
 
-    def test_create_storage_table_fallback_uses_resolved_tenant_id(self):
+    def test_existing_result_table_repairs_storage_through_metadata(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_VIEW}_auto_1"
         created_storage = SimpleNamespace(table_id=table_name, storage_cluster_id=10, bk_tenant_id="tenant_b")
 
         filter_mock = MagicMock()
         filter_mock.first.return_value = None
+        filter_mock.exists.return_value = False
+        filter_mock.get.return_value = created_storage
 
         with (
             patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=filter_mock),
@@ -211,10 +241,8 @@ class TestMultiTenantAndFieldsUpdate:
                 side_effect=ValueError("结果表已经存在"),
                 create=True,
             ),
-            patch(
-                "rum.core.discover.precalculation.storage.ESStorage.objects.create",
-                return_value=created_storage,
-            ) as mock_es_create,
+            patch.object(DataSourceResultTable.objects, "filter") as relation,
+            patch.object(RumPrecalculateStorage, "update_result_table") as repair,
             patch("rum.core.discover.precalculation.storage.get_global_user", return_value="admin"),
         ):
             result = RumPrecalculateStorage.create_storage_table(
@@ -226,7 +254,8 @@ class TestMultiTenantAndFieldsUpdate:
             )
 
         assert result is created_storage
-        assert mock_es_create.call_args.kwargs["bk_tenant_id"] == "tenant_b"
+        relation.assert_called_once_with(bk_tenant_id="tenant_b", table_id=table_name, bk_data_id=12345)
+        repair.assert_called_once_with(table_name, 10, "view", bk_tenant_id="tenant_b")
 
     def test_update_result_table_uses_passed_tenant_id(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
@@ -249,11 +278,20 @@ class TestMultiTenantAndFieldsUpdate:
         assert payload["bk_tenant_id"] == "tenant_c"
         assert payload["operator"] == "tenant_admin"
         assert payload["table_id"] == table_name
-        assert len(payload["field_list"]) <= len(RumPrecalculateStorageConfig.get_table_schema("session"))
+        assert payload["external_storage"]["elasticsearch"]["index_set"] == table_name
+        assert payload["bk_biz_id_alias"] == "bk_biz_id"
+        assert payload["time_option"] == {"es_type": "long", "unit": "microsecond"}
+        assert payload["option"]["time_field"] == {"name": "min_start_time", "type": "long", "unit": "microsecond"}
+        fields = {field["field_name"]: field for field in payload["field_list"]}
+        assert "time" not in fields
+        assert fields["bk_biz_id"]["option"] == {"es_type": "integer"}
+        assert fields["duration"]["option"] == {"es_type": "long", "unit": "microsecond"}
+        assert not fields["bk_biz_id"]["is_reserved_check"] and not fields["duration"]["is_reserved_check"]
 
     def test_handle_fields_update_skips_when_effective_schema_and_cluster_match(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
         global_datalink = SimpleNamespace(
+            bk_tenant_id="tenant_a",
             bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID,
             pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": 10}]},
         )
@@ -266,14 +304,14 @@ class TestMultiTenantAndFieldsUpdate:
                 "option": f.get("option"),
             }
             for f in RumPrecalculateStorage._get_effective_table_schema("session")
-        ] + [{"field_name": "time", "type": "timestamp", "tag": "timestamp", "option": {}}]
+        ] + [{"field_name": "time", "option": {"es_type": "long", "unit": "microsecond"}}]
 
         with (
             patch.object(DataLink.objects, "all", return_value=[global_datalink]),
             patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=[storage]),
             patch(
                 "rum.core.discover.precalculation.storage.resource.metadata.query_result_table_source",
-                return_value={"field_list": metadata_field_list},
+                return_value={"field_list": metadata_field_list, "option": RUM_PRECALCULATE_RESULT_TABLE_OPTION},
                 create=True,
             ),
             patch.object(RumPrecalculateStorage, "update_result_table") as mock_update_rt,
@@ -282,13 +320,15 @@ class TestMultiTenantAndFieldsUpdate:
 
         mock_update_rt.assert_not_called()
 
-    def test_handle_fields_update_continues_when_single_datalink_tenant_resolution_fails(self):
+    def test_handle_fields_update_isolates_invalid_clusters(self):
         table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
         bad_biz_datalink = SimpleNamespace(
+            bk_tenant_id="tenant_b",
             bk_biz_id=999999,
-            pre_calculate_config={"cluster": [{"table_name": "rum_bad_session_1", "cluster_id": 10}]},
+            pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": 11}]},
         )
         global_datalink = SimpleNamespace(
+            bk_tenant_id="tenant_a",
             bk_biz_id=GLOBAL_CONFIG_BK_BIZ_ID,
             pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": 99}]},
         )
@@ -296,11 +336,6 @@ class TestMultiTenantAndFieldsUpdate:
 
         with (
             patch.object(DataLink.objects, "all", return_value=[bad_biz_datalink, global_datalink]),
-            patch.object(
-                RumPrecalculateStorage,
-                "_resolve_tenant_id",
-                side_effect=ValueError("convert bk_biz_id to bk_tenant_id failed"),
-            ),
             patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=[storage]),
             patch(
                 "rum.core.discover.precalculation.storage.resource.metadata.query_result_table_source",
@@ -317,3 +352,55 @@ class TestMultiTenantAndFieldsUpdate:
             table_kind="session",
             bk_tenant_id="tenant_a",
         )
+
+    def test_same_table_repaired_per_tenant_and_previous_context_restored(self, mocker):
+        table_name = f"{RumGlobalTablePrefix.PRECALCULATE_SESSION}_auto_1"
+        links = [
+            DataLink(
+                bk_tenant_id=tenant_id,
+                bk_biz_id=0,
+                pre_calculate_config={"cluster": [{"table_name": table_name, "cluster_id": cluster_id}]},
+            )
+            for tenant_id, cluster_id in [("tenant_a", 10), ("tenant_b", 99)]
+        ]
+        mocker.patch.object(DataLink.objects, "all", return_value=links)
+        lookup = mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=[])
+        seen = []
+
+        def create_storage(*args, **kwargs):
+            seen.append((get_local_tenant_id(), kwargs["bk_tenant_id"], args[1]))
+            if args[1] == 10:
+                raise RuntimeError("timeout")
+
+        mocker.patch.object(RumPrecalculateStorage, "create_storage_table", side_effect=create_storage)
+        previous = get_local_tenant_id()
+        RumPrecalculateStorage.handle_fields_update("session")
+        assert get_local_tenant_id() == previous
+        assert seen == [("tenant_a", "tenant_a", 10), ("tenant_b", "tenant_b", 99)]
+        assert lookup.call_args_list == [
+            call(bk_tenant_id="tenant_a", table_id__in=[table_name]),
+            call(bk_tenant_id="tenant_b", table_id__in=[table_name]),
+        ]
+
+    def test_existing_apps_bootstrap_once_and_retry_missing_shard(self, mocker, businesses):
+        businesses.return_value = [("tenant_a", 1), ("tenant_a", 2)]
+        tables = RumPrecalculateStorage._build_default_clusters(10, ("view",))
+        link = DataLink(bk_tenant_id="tenant_a", bk_biz_id=0, pre_calculate_config={"cluster": tables})
+        mocker.patch.object(DataLink.objects, "all", side_effect=[[], [link]])
+        resolve = mocker.patch.object(RumPrecalculateStorage, "get_datalink_or_none", return_value=link)
+        mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=[])
+        create = mocker.patch.object(
+            RumPrecalculateStorage, "create_storage_table", side_effect=[RuntimeError(), None, None, None, None]
+        )
+        RumPrecalculateStorage.handle_fields_update("view")
+        resolve.assert_called_once_with(1, "view", "tenant_a")
+        assert create.call_count == 5
+        ready = [SimpleNamespace(table_id=entry["table_name"], storage_cluster_id=10) for entry in tables[1:]]
+        mocker.patch("rum.core.discover.precalculation.storage.ESStorage.objects.filter", return_value=ready)
+        mocker.patch(
+            "rum.core.discover.precalculation.storage.resource.metadata.query_result_table_source", create=True
+        )
+        mocker.patch.object(RumPrecalculateStorage, "_schema_matches", return_value=True)
+        create = mocker.patch.object(RumPrecalculateStorage, "create_storage_table")
+        RumPrecalculateStorage.handle_fields_update("view")
+        create.assert_called_once_with(0, 10, tables[0]["table_name"], "view", bk_tenant_id="tenant_a")

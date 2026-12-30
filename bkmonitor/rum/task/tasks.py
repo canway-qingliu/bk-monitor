@@ -23,6 +23,8 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
     """
     异步创建 RUM 应用数据源
     """
+    from rum.core.handlers.application_helper import tenant_context
+
     try:
         application = RumApplication.objects.get(id=application_id)
     except RumApplication.DoesNotExist:
@@ -30,7 +32,8 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
         return
 
     try:
-        application.apply_datasource(es_storage_config)
+        with tenant_context(application.bk_tenant_id):
+            application.apply_datasource(es_storage_config)
         logger.info(
             f"[create_application_async] application: {application.bk_biz_id}-{application.app_name} "
             f"datasource created successfully"
@@ -46,6 +49,12 @@ def create_application_async(application_id, es_storage_config, cur_retry_times=
         return
 
     RumApplicationConfig.refresh_k8s([application])
+    try:
+        from rum.core.discover.precalculation.storage import RumPrecalculateStorage
+
+        RumPrecalculateStorage.ensure_for_application(application)
+    except Exception:
+        logger.exception("[RumPrecalculateStorage] 初始化失败，等待巡检补建，application_id=%s", application_id)
 
 
 @app.task(ignore_result=True, queue="celery_cron")

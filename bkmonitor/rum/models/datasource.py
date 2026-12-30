@@ -25,7 +25,8 @@ from common.log import logger
 from constants.data_source import DataSourceLabel, DataTypeLabel
 from core.drf_resource import api, resource
 from metadata import models as metadata_models
-from rum.constants import DATABASE_CONNECTION_NAME, RUM_ELASTICSEARCH_CLUSTER_ID, RUM_KAFKA_CLUSTER_ID
+from rum.constants import DATABASE_CONNECTION_NAME, RUM_KAFKA_CLUSTER_ID
+from rum.core.handlers.application_helper import RumApplicationHelper
 from constants.rum import (
     RumDataSourceConfig,
     RUM_RESULT_TABLE_OPTION,
@@ -318,11 +319,9 @@ class RumDataSource(RumDataSourceConfigBase):
         if self.result_table_id:
             table_id = self.result_table_id
 
-        es_storage_cluster = option.get("es_storage_cluster") or RUM_ELASTICSEARCH_CLUSTER_ID
-        if not es_storage_cluster:
-            raise ValueError(
-                "es_storage_cluster is required, either from option or RUM_ELASTICSEARCH_CLUSTER_ID setting"
-            )
+        es_storage_cluster = RumApplicationHelper.resolve_app_cluster(
+            self.bk_biz_id, cluster_id=option.get("es_storage_cluster")
+        )
 
         bk_tenant_id = bk_biz_id_to_bk_tenant_id(self.bk_biz_id)
         params = {
@@ -365,7 +364,7 @@ class RumDataSource(RumDataSourceConfigBase):
         # 获取集群信息，处理冷热集群
         try:
             cluster_info_list = api.metadata.query_cluster_info(
-                bk_tenant_id=bk_biz_id_to_bk_tenant_id(self.bk_biz_id),
+                bk_tenant_id=bk_tenant_id,
                 cluster_id=es_storage_cluster,
                 cluster_type="elasticsearch",
             )
@@ -463,17 +462,17 @@ class RumDataSource(RumDataSourceConfigBase):
 
     @cached_property
     def retention(self):
-        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).values_list(
-            "retention", flat=True
-        )[0]
+        return self.storage.retention
 
     @cached_property
     def es_client(self):
-        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).first().get_client()
+        return self.storage.get_client()
 
     @cached_property
     def storage(self):
-        return metadata_models.ESStorage.objects.filter(table_id=self.result_table_id).first()
+        return metadata_models.ESStorage.objects.filter(
+            bk_tenant_id=bk_biz_id_to_bk_tenant_id(self.bk_biz_id), table_id=self.result_table_id
+        ).first()
 
     @classmethod
     def stop(cls, bk_biz_id, app_name):

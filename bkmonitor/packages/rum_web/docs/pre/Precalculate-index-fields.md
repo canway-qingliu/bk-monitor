@@ -9,6 +9,13 @@
 | View | `write_*_rum_global_view_precalculate_auto_*` | `SHA-256(租户与 View 身份):window_id` | 同一窗口的增量、最终快照覆盖同一文档，重开窗口独立保存 |
 | Session | `write_*_rum_global_session_precalculate_auto_*` | `SHA-256(租户与 Session 身份):window_id` | 同一窗口的增量、最终快照覆盖同一文档，重开窗口独立保存 |
 
+### 存储路由与巡检
+
+- `DataLink` 按 `(bk_tenant_id, bk_biz_id)` 唯一，业务 `0` 仅代表本租户默认配置。升级时按存量应用回填唯一可确定的业务租户；旧全局配置及归属不明确的配置保留在 `system`，不跨租户复制集群 ID。
+- 原始数据使用应用显式指定的 ES，未指定时依次查找 `RUM_APP_DEFAULT_ES_STORAGE_CLUSTER`、业务及租户默认 DataLink、`RUM_ELASTICSEARCH_CLUSTER_ID`、本租户的 `_default` ES。显式集群不属于当前租户时拒绝创建。
+- View 和 Session 分别查找业务分表、本租户默认分表。没有配置时，从 DataLink 开始查找 ES，默认每类 5 张分表。业务独立建表时在 `_auto_` 前追加 `_biz_<业务 ID>` 或 `_space_<空间 ID>`。按 `bk_biz_id:app_name` 选择分表，缺少节点时不缩减路由集合。
+- 后台创建应用数据源成功后初始化预计算存储。每小时按租户和表名巡检，补建缺表并同步字段和集群配置；同一租户同名表指向不同集群时跳过该表。查询以 `min_start_time` 为时间字段。
+
 ### 类型约定
 
 - 时间戳和耗时字段统一使用 `long`，数值单位为微秒（µs）；`date` 字段使用 `yyyy-MM-dd`。
